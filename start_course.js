@@ -1,9 +1,13 @@
 'use strict';
 
 const path = require('node:path');
-const { createInterface } = require('node:readline/promises');
+const { configure, createConsole } = require('./刷课脚本/quiz_api');
+const { assist } = require('./刷课脚本/quiz_page');
+const { loadApi, saveApi } = require('./刷课脚本/quiz_store');
+const { createAutoQuiz } = require('./刷课脚本/auto_quiz');
 const { setTimeout: delay } = require('node:timers/promises');
 const { listenForStop } = require('./instance');
+const { courseKey, selectCourses, createQueue, loadQueue, saveQueue } = require('./course_queue');
 const { processCourse } = require('./刷课脚本/course_progress');
 
 const HOME = 'https://i.chaoxing.com/';
@@ -73,11 +77,19 @@ async function connectExistingEdge(chromium, signal) {
     let prompted = false;
     const browser = await poll(async () => {
         try {
-            return await chromium.connectOverCDP('remote-debugging://msedge', { noDefaults: true, timeout: 45000 });
+            return await chromium.connectOverCDP('remote-debugging://msedge', {
+                noDefaults: true,
+                // Existing tabs may be sleeping or waiting on a stalled navigation.
+                maxPageAttachTime: 8000,
+                timeout: 45000
+            });
         } catch (error) {
             signal.throwIfAborted();
             if (!/DevToolsActivePort file not found|invalid DevToolsActivePort file/i.test(error.message)) {
-                if (error.name === 'TimeoutError' || /Could not connect to msedge/i.test(error.message)) {
+                if (error.name === 'TimeoutError') {
+                    throw new Error('等待 Edge 调试连接超时（45 秒）。若已允许，请保持 Edge 打开后重试。', { cause: error });
+                }
+                if (/Could not connect to msedge/i.test(error.message)) {
                     throw new Error('Edge 的调试端点已就绪，但连接未建立。请在 Edge 确认调试连接请求；若没有请求，请在 ' +
                         settings + ' 取消勾选再重新勾选远程调试，然后重试。', { cause: error });
                 }
@@ -130,8 +142,7 @@ async function discoverCourses(page, signal, existingEdge) {
         if (!isCourseEntry(url) && !isCourseHome(url)) continue;
         const ids = courseIds(url);
         if (!link.name || ![ids.courseId, ids.clazzid, ids.cpi].every(id => /^\d+$/.test(id || ''))) continue;
-        const key = [ids.courseId, ids.clazzid, ids.cpi].join(':');
-        unique.set(key, { ...ids, name: link.name, href: url.href });
+        unique.set(courseKey(ids), { ...ids, name: link.name, href: url.href });
     }
     return [...unique.values()];
 }
@@ -202,12 +213,21 @@ function parseSeekPosition(text) {
     return Number.isFinite(seconds) ? { seconds } : null;
 }
 
-async function monitorCourse(page, course, signal, registerSeek) {
+const temporaryNetworkError = error =>
+    /\bnet::ERR_(?:INTERNET_DISCONNECTED|NETWORK_CHANGED|CONNECTION_(?:RESET|CLOSED|TIMED_OUT|REFUSED)|TIMED_OUT|NAME_NOT_RESOLVED)\b/i.test(error.message);
+
+function reviewNote(item) {
+    const count = item.remaining > 0 ? '（目录显示剩余 ' + item.remaining + ' 个任务）' : '';
+    return item.title + count + '｜' + item.reasons.join('、');
+}
+
+async function monitorCourse(page, course, signal, registerSeek, answerQuiz) {
     let prior = '';
     const reported = new Map();
     return processCourse(page, {
         signal,
         registerSeek,
+        answerQuiz,
         guard() {
             if (isLoginUrl(page.url())) throw new LoginExpiredError('学习通登录已过期');
             if (!matchesCourse(page.url(), course)) throw new Error('学习页已离开所选课程或班级');
@@ -224,6 +244,10 @@ async function monitorCourse(page, course, signal, registerSeek) {
         onSection(row) {
             if (row.state === 'unknown') log('目录未标明任务状态，核对小节《' + row.title + '》的任务卡片');
             else log('正在核对《' + row.title + '》的任务卡片。');
+        },
+        onReview(row, reasons) {
+            const status = reasons.includes('需要答题') ? '已跳过答题，记录为待复核。' : '已记录为待复核。';
+            log('《' + row.title + '》' + status + reasons.join('、'));
         },
         onTasks(row, tab, tasks) {
             if (!tasks.length) return;
@@ -269,6 +293,7 @@ async function main() {
     let launching;
     let home;
     let readline;
+    let api;
     let closing;
     const stop = () => {
         if (closing) return closing;
@@ -323,6 +348,7 @@ async function main() {
                 log('已找到已打开的学习通课程列表。');
                 return current;
             }
+            log('正在当前 Edge 中打开学习通课程列表。');
         }
         const tab = (!existingEdge && context.pages()[0]) || await openTab();
         await waitLogin(tab, context, signal, existingEdge);
@@ -363,7 +389,8 @@ async function main() {
         home = await openCourseList();
     }
 
-    async function runSelected(course, registerSeek) {
+    async function runSelected(course, registerSeek, batch) {
+        const answerQuiz = createAutoQuiz(api, log);
         for (let attempt = 1; attempt <= 3; attempt++) {
             signal.throwIfAborted();
             const opened = new Set();
@@ -375,8 +402,8 @@ async function main() {
                 landing.on('popup', popup => opened.add(ownTab(popup)));
                 const study = await enterCourse(landing, opened, course, signal);
                 log('已核对课程及班级，开始处理《' + course.name + '》。');
-                const result = await monitorCourse(study, course, signal, registerSeek);
-                if (result.status === 'incomplete') {
+                const result = await monitorCourse(study, course, signal, registerSeek, answerQuiz);
+                if (result.status === 'incomplete' && !batch) {
                     if (matchesCourse(study.url(), course)) holdForReview = study;
                 }
                 return result;
@@ -391,6 +418,9 @@ async function main() {
                     log(existingEdge ? 'Edge 连接已断开，正在重新连接。' : '专用浏览器已退出，重新打开并进入同一门课程。');
                 } else if (error instanceof CourseEntryNotReadyError) {
                     log(error.message + '，重试进入同一门课程。');
+                } else if (temporaryNetworkError(error)) {
+                    log('网络连接中断，正在等待后重试《' + course.name + '》（第 ' + (attempt + 1) + '/3 次）。');
+                    await delay(attempt * 1500, undefined, { signal });
                 } else {
                     throw error;
                 }
@@ -400,7 +430,7 @@ async function main() {
         }
     }
 
-    async function runAndReport(course, allowSeek = false) {
+    async function runAndReport(course, allowSeek = false, batch = false) {
         let seekVideo;
         let seeking = false;
         const registerSeek = allowSeek ? action => { seekVideo = action; } : undefined;
@@ -424,21 +454,18 @@ async function main() {
         readline?.on('line', handleLine);
         let result;
         try {
-            result = await runSelected(course, registerSeek);
+            result = await runSelected(course, registerSeek, batch);
         } finally {
             readline?.off('line', handleLine);
         }
         if (result.status === 'complete') {
             log('《' + course.name + '》的目录已确认全部完成。');
-            return true;
+            return result;
         }
         log('《' + course.name + '》还有 ' + result.pending.length + ' 节未确认完成。');
         if (result.haltedAt) log('已暂停处理《' + result.haltedAt + '》，等待核对。');
-        for (const item of result.details) {
-            const count = item.remaining > 0 ? '（目录显示剩余 ' + item.remaining + ' 个任务）' : '';
-            log('  ' + item.title + count + ' ' + item.reasons.join('、'));
-        }
-        return false;
+        for (const item of result.details) log('  ' + reviewNote(item));
+        return result;
     }
 
     async function getCourses() {
@@ -457,7 +484,60 @@ async function main() {
         return courses;
     }
 
+    async function askPlaybackMode() {
+        const mode = (await readline.question('进度条模式：1 正常播放（默认），2 自动拖到最右端：', { signal })).trim();
+        if (mode && mode !== '1' && mode !== '2') {
+            log('请输入 1 或 2，可重新选择课程。');
+            return null;
+        }
+        if (mode === '2') log('视频开始播放后会自动尝试拖到最右端，锁定进度条的视频继续正常播放。');
+        return mode === '2';
+    }
+
+    function showQueue(queue, available, showNotes) {
+        const labels = { waiting: '待运行', complete: '已确认完成', review: '待核对', error: '失败，可重试' };
+        const matched = queue.items.filter(item => available.has(item.id));
+        for (const item of matched) {
+            const course = available.get(item.id);
+            log('  《' + course.name + '》（班级 ' + course.clazzid + '） ' + labels[item.status]);
+            if (showNotes) for (const note of item.notes || []) log('    ' + note);
+        }
+        const counts = Object.keys(labels).map(status => labels[status] + ' ' + matched.filter(item => item.status === status).length);
+        const missing = queue.items.length - matched.length;
+        log('队列汇总 ' + counts.join('，') + (missing ? '，当前列表找不到 ' + missing + ' 门' : ''));
+    }
+
+    async function runQueue(queue, available) {
+        const pending = queue.items.filter(item => item.status !== 'complete' && available.has(item.id));
+        const ordered = [...pending.filter(item => item.status === 'waiting'), ...pending.filter(item => item.status !== 'waiting')];
+        for (const [index, item] of ordered.entries()) {
+            signal.throwIfAborted();
+            const course = available.get(item.id);
+            log('队列 ' + (index + 1) + '/' + ordered.length + '  《' + course.name + '》（班级 ' + course.clazzid + '）');
+            try {
+                const result = await runAndReport(course, queue.allowSeek, true);
+                item.status = result.status === 'complete' ? 'complete' : 'review';
+                item.notes = result.status === 'complete' ? undefined :
+                    ['还有 ' + result.pending.length + ' 节未确认完成。', ...result.details.map(reviewNote)];
+            } catch (error) {
+                signal.throwIfAborted();
+                item.status = 'error';
+                item.notes = [temporaryNetworkError(error) ? '网络连接失败，恢复后可续跑。' : '本次处理失败，请查阅终端错误。'];
+                log('《' + course.name + '》处理失败：' + error.message.split('\n')[0]);
+            }
+            await saveQueue(queue);
+        }
+        showQueue(queue, available, false);
+    }
+
     try {
+        api = await loadApi().catch(() => {
+            log('无法读取加密配置，已关闭自动答题。可输入 api 重新配置。');
+            return null;
+        });
+        log('v' + require('./package.json').version + (api
+            ? '  已启用自动答题和提交。' + new URL(api.url).origin + '  ' + api.model + '，可能产生费用。'
+            : '  未配置密钥，自动跳过答题。'));
         await openBrowser();
         if (args.length) {
             const candidates = matchingCourses(await getCourses(), args.join(' ').trim());
@@ -465,7 +545,7 @@ async function main() {
                 listCourses(candidates);
                 throw new Error(candidates.length ? '课程名称匹配到多门课程，请使用交互模式选择班级' : '未找到所选课程');
             }
-            if (!(await runAndReport(candidates[0]))) {
+            if ((await runAndReport(candidates[0])).status !== 'complete') {
                 process.exitCode = 2;
                 log(existingEdge ? '已保留学习通标签页供核对，可运行 stop.cmd 退出。' :
                     '已保留专用 Edge 供核对，可关闭浏览器或运行 stop.cmd 退出。');
@@ -484,19 +564,58 @@ async function main() {
             }
             return;
         }
-        readline = createInterface({ input: process.stdin, output: process.stdout });
+        const terminal = createConsole(process.stdin, process.stdout);
+        readline = terminal.readline;
+        readline.on('SIGINT', onSignal);
+        const ask = async prompt => (await readline.question(prompt, { signal })).trim();
         for (;;) {
-            const input = (await readline.question('\n输入课程名，或输入 list 查看课程、exit 退出：', { signal })).trim();
+            const input = await ask('\n输入课程名，或输入 list 查看课程、batch 批量、resume 续跑、report 汇总、api 配置、ai 答题、exit 退出：');
             if (!input) continue;
-            if (input.toLowerCase() === 'exit') return;
+            const command = input.toLowerCase();
+            if (command === 'exit') return;
             try {
+                if (command === 'api') {
+                    const next = await configure(api, ask, terminal.readKey, log, signal);
+                    if (next === api && api) continue;
+                    await saveApi(next);
+                    api = next;
+                    log(api ? '已加密保存，跑课时自动答题并提交。' : '已清除配置，自动跳过答题。');
+                    continue;
+                }
+                if (command === 'ai') {
+                    if (!context) await openBrowser();
+                    await assist(context, api, ask, log, signal);
+                    continue;
+                }
                 const courses = await getCourses();
                 if (!courses.length) {
                     log('暂未获取课程列表，请在浏览器确认登录后重试。');
                     continue;
                 }
-                if (input.toLowerCase() === 'list') {
+                if (command === 'list') {
                     listCourses(courses);
+                    continue;
+                }
+                if (command === 'batch' || command === 'resume' || command === 'report') {
+                    const available = new Map(courses.map(course => [courseKey(course), course]));
+                    if (command === 'batch') {
+                        listCourses(courses);
+                        const selection = (await readline.question('选课序号（如 1,3-5，或 all 全部；回车取消）：', { signal })).trim();
+                        if (!selection) continue;
+                        const selected = selectCourses(selection, courses);
+                        log('本次将按以下顺序处理。');
+                        listCourses(selected);
+                        const allowSeek = await askPlaybackMode();
+                        if (allowSeek === null) continue;
+                        const queue = createQueue(selected, allowSeek);
+                        await saveQueue(queue);
+                        await runQueue(queue, available);
+                    } else {
+                        const queue = await loadQueue();
+                        if (!queue) log('还没有保存的队列，可以输入 batch 创建。');
+                        else if (command === 'report') showQueue(queue, available, true);
+                        else await runQueue(queue, available);
+                    }
                     continue;
                 }
                 const candidates = matchingCourses(courses, input);
@@ -510,13 +629,8 @@ async function main() {
                     log(candidates.length ? '序号无效，请重新选择。' : '未找到课程，可输入 list 查看。');
                     continue;
                 }
-                const mode = (await readline.question('进度条模式：1 正常播放（默认），2 自动拖到最右端：', { signal })).trim();
-                if (mode && mode !== '1' && mode !== '2') {
-                    log('请输入 1 或 2，可重新选择课程。');
-                    continue;
-                }
-                if (mode === '2') log('视频开始播放后会自动尝试拖到最右端，锁定进度条的视频继续正常播放。');
-                await runAndReport(course, mode === '2');
+                const allowSeek = await askPlaybackMode();
+                if (allowSeek !== null) await runAndReport(course, allowSeek);
             } catch (error) {
                 signal.throwIfAborted();
                 log('处理未完成：' + error.message);

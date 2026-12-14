@@ -8,6 +8,7 @@ const sampleInterval = 1500;
 const settleTime = 6000;
 const unconfirmedVideo = '视频已结束，平台尚未确认任务完成';
 const unconfirmedDocument = '课件已滚到底，平台尚未确认任务完成';
+const questionRequired = '需要答题';
 class StudyContextChangedError extends Error {}
 
 function describeCatalog(rows) {
@@ -100,7 +101,7 @@ function readFrame() {
         if (!visible(card) && !playerFrames.length && !direct.length && !documentFrames.length) return [];
         const state = labels.size !== 1 ? 'unknown' : labels.has('任务点未完成') ? 'pending' : 'complete';
         return [{
-            index, state,
+            index, state, unlabeledTask: labels.size === 0,
             iframeIndex: playerFrames.length === 1 && !direct.length && !documentFrames.length ? iframes.indexOf(playerFrames[0]) : -1,
             videoIndex: direct.length === 1 && !playerFrames.length && !documentFrames.length ? videos.indexOf(direct[0]) : -1,
             documentIndex: documentFrames.length === 1 && !playerFrames.length && !direct.length ? iframes.indexOf(documentFrames[0]) : -1
@@ -110,23 +111,32 @@ function readFrame() {
     if (region && /^\/(?:mooc\d*-ans\/)?knowledge\/cards\/?$/i.test(location.pathname)) {
         const viewers = iframes.filter(frame => region.contains(frame) && visible(frame) && documentFrame(frame));
         if (viewers.length === 1) {
-            const documentIndex = iframes.indexOf(viewers[0]);
+            const [viewer] = viewers;
+            const documentIndex = iframes.indexOf(viewer);
             if (!tasks.some(task => task.documentIndex === documentIndex)) {
-                const unbound = tasks.filter(task => task.state === 'unknown' &&
+                const unbound = tasks.filter(task => task.unlabeledTask &&
                     task.iframeIndex < 0 && task.videoIndex < 0 && task.documentIndex < 0);
-                if (unbound.length === 1 && tasks.length === 1 && region.contains(badges[unbound[0].index]?.node)) {
+                const marker = unbound.length === 1 ? badges[unbound[0].index]?.node : null;
+                if (marker && region.contains(marker) &&
+                    (marker.compareDocumentPosition(viewer) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+                    tasks.every(task => task === unbound[0] || task.state === 'complete')) {
                     unbound[0].documentIndex = documentIndex;
                 } else if (!tasks.length) {
-                    tasks.push({ index: badges.length, state: 'unknown', iframeIndex: -1, videoIndex: -1, documentIndex });
+                    tasks.push({ index: badges.length, state: 'unknown', unmarkedDocument: true,
+                        iframeIndex: -1, videoIndex: -1, documentIndex });
                 }
             }
         }
     }
-    const question = Array.from(document.querySelectorAll('.ans-videoquiz, .ans-video-quiz, .video-quiz, .chapter-test, #videoquiz-submit')).some(visible) ||
+    // An inline worksheet can share the page with unrelated videos. Only a player
+    // prompt or a modal should interrupt media playback.
+    const blockingQuiz = Array.from(document.querySelectorAll('.ans-videoquiz, .ans-video-quiz, .video-quiz, #videoquiz-submit,' +
+        ' :is([aria-modal=true],dialog[open],.video-js) :is(.chapter-test,.TiMu,.questionLi)')).some(visible);
+    const inlineQuiz = Array.from(document.querySelectorAll('.chapter-test, .TiMu .Zy_TItle, .questionLi .mark_name')).some(visible) ||
         (Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(el => visible(el) || visible(el.closest('label') || el)).length >= 2 &&
             Array.from(document.querySelectorAll('button, a, input[type="submit"]')).some(el => visible(el) &&
                 /^(提交答案|提交并继续|提交|交卷)$/.test((el.value || el.textContent).trim())));
-    return { tasks, question };
+    return { tasks, blockingQuiz, inlineQuiz };
 }
 
 async function activeFrames(top, chapterId) {
@@ -153,7 +163,8 @@ async function capture(page, chapterId) {
     const frames = await activeFrames(page.mainFrame(), chapterId);
     const results = await Promise.all(frames.map(frame => frame.evaluate(readFrame).catch(() => null)));
     return {
-        question: results.some(result => result?.question),
+        blockingQuiz: results.some(result => result?.blockingQuiz),
+        inlineQuiz: results.some(result => result?.inlineQuiz),
         tasks: results.flatMap((result, i) => (result?.tasks || []).map(task => ({
             ...task, frame: frames[i], key: i + ':' + task.index, frameUrl: frames[i].url()
         })))
@@ -200,17 +211,19 @@ async function prepareVideo(video) {
     }, undefined, { timeout: 1200 }).catch(() => {});
 }
 
-async function waitForTasks(readTasks, processed, signal, guard, videoTab, materialTab) {
+async function waitForTasks(readTasks, processed, signal, guard, videoTab, materialTab, quizTab) {
     let signature;
     let settledSince;
     let lastObserved = [];
+    let inlineQuiz = false;
     let revealed;
     const deadline = Date.now() + (videoTab ? 60000 : materialTab ? 12000 : 25000);
     while (Date.now() < deadline) {
         signal.throwIfAborted();
         await guard();
         const snapshot = await readTasks();
-        if (snapshot.question || snapshot.sectionComplete) return snapshot;
+        if (snapshot.blockingQuiz || snapshot.sectionComplete) return snapshot;
+        inlineQuiz = snapshot.inlineQuiz || quizTab;
         const observed = await Promise.all(snapshot.tasks.map(async task => {
             if (task.state !== 'pending') return task;
             if (task.documentIndex >= 0) return { ...task, documentReady: Boolean(await locateDocument(task)) };
@@ -225,11 +238,12 @@ async function waitForTasks(readTasks, processed, signal, guard, videoTab, mater
             settledSince = Date.now();
         }
         lastObserved = observed;
-        if (observed.length && Date.now() - settledSince >= settleTime) {
+        if ((observed.length || inlineQuiz) && Date.now() - settledSince >= settleTime) {
             const untried = observed.filter(task => task.state === 'pending' && !processed.has(task.key));
+            const loading = untried.filter(task => !task.media?.errorCode);
             if (untried.some(task => task.media?.ready || task.documentReady) ||
-                !untried.some(task => task.iframeIndex >= 0 || task.videoIndex >= 0 || task.documentIndex >= 0)) return { tasks: observed };
-            const lazy = untried.find(task => task.iframeIndex >= 0 || task.documentIndex >= 0);
+                !loading.some(task => task.iframeIndex >= 0 || task.videoIndex >= 0 || task.documentIndex >= 0)) return { tasks: observed, inlineQuiz };
+            const lazy = loading.find(task => task.iframeIndex >= 0 || task.documentIndex >= 0);
             if (lazy && lazy.key !== revealed) {
                 await guard();
                 revealed = lazy.key;
@@ -239,7 +253,7 @@ async function waitForTasks(readTasks, processed, signal, guard, videoTab, mater
         }
         await delay(sampleInterval, undefined, { signal });
     }
-    return { tasks: lastObserved.map(task => ({
+    return { inlineQuiz, tasks: lastObserved.map(task => ({
         ...task, media: task.media ? { ...task.media, ready: false } : null, documentReady: false
     })) };
 }
@@ -439,13 +453,15 @@ async function playTask(page, chapterId, task, signal, guard, onPlayback, regist
     await guard();
     const current = await capture(page, chapterId);
     const same = current.tasks.find(candidate => candidate.frame === task.frame && candidate.index === task.index);
-    if (current.question) return '需要答题';
+    if (current.blockingQuiz) return questionRequired;
     if (!same || same.state !== 'pending' || same.frameUrl !== task.frameUrl ||
         same.iframeIndex !== task.iframeIndex || same.videoIndex !== task.videoIndex) return null;
     const video = await locateVideo(same);
     const before = await readVideo(video);
     if (!before?.ready || before.source !== task.media.source) return '视频尚未加载或发生切换';
     if (before.ended) return unconfirmedVideo;
+    const pauseVideo = () => video.evaluate((el, source) => { if (el.currentSrc === source && !el.paused) el.pause(); },
+        before.source, { timeout: 1000 }).catch(() => {});
     await guard();
     const player = video.locator('xpath=ancestor::*[contains(concat(" ",normalize-space(@class)," ")," video-js ")][1]');
     let request = await requestPlayback(player, video, before.source);
@@ -463,11 +479,13 @@ async function playTask(page, chapterId, task, signal, guard, onPlayback, regist
             await delay(sampleInterval, undefined, { signal });
             await guard();
             const observation = await capture(page, chapterId);
-            if (observation.question) return '需要答题';
+            if (observation.blockingQuiz) {
+                if (before.paused) await pauseVideo();
+                return questionRequired;
+            }
             const badge = observation.tasks.find(candidate => candidate.frame === task.frame && candidate.index === task.index);
             if (badge?.state === 'complete') {
-                await video.evaluate((el, source) => { if (el.currentSrc === source && !el.paused) el.pause(); }, before.source,
-                    { timeout: 1000 }).catch(() => {});
+                await pauseVideo();
                 return null;
             }
             const media = await readVideo(video);
@@ -498,7 +516,7 @@ async function playTask(page, chapterId, task, signal, guard, onPlayback, regist
                             const snapshot = await capture(page, chapterId);
                             const stillPending = snapshot.tasks.some(card => card.frame === task.frame &&
                                 card.index === task.index && card.state === 'pending');
-                            return stillPending && !snapshot.question;
+                            return stillPending && !snapshot.blockingQuiz;
                         };
                         const seek = target => seekWithPlayer(page, player, video, before.source, target, signal, canSeek);
                         const outcome = await seek({ percent: 100 }).catch(error => {
@@ -521,13 +539,17 @@ async function playTask(page, chapterId, task, signal, guard, onPlayback, regist
                 request = await requestPlayback(player, video, before.source, true);
                 if (request === 'manual') return '浏览器未允许自动播放，请在 Edge 中点播放';
             }
-            if (advanced && idle >= 90000) return media.paused ? '播放中途暂停，请检查播放器' : '播放停滞，待人工核对';
+            if (advanced && idle >= 90000) {
+                if (before.paused && !media.paused) await pauseVideo();
+                return media.paused ? '播放中途暂停，请检查播放器' : '播放停滞，待人工核对';
+            }
             if (!advanced) {
                 if (media.paused && idle >= 18000) {
                     return request === 'unavailable' ? '播放器未能启动，请检查网页上的播放按钮' : '播放器仍处于暂停状态，视频时间没有推进';
                 }
                 const buffering = media.readyState < 3 || media.seeking;
                 if (idle >= (buffering ? 45000 : 25000)) {
+                    if (before.paused && !media.paused) await pauseVideo();
                     return buffering ? '播放器缓冲超时，视频时间没有推进' : '播放器报告正在播放，但视频时间没有推进';
                 }
             }
@@ -538,7 +560,7 @@ async function playTask(page, chapterId, task, signal, guard, onPlayback, regist
 }
 
 function manualType(title) {
-    if (/章节测验|单元测验|课堂测验|答题|作业|考试|练习题/.test(title)) return '需要答题';
+    if (/(?:章节|单元|课堂|课后|随堂)(?:测验|测试)|^测验$|答题|作业|考试|练习题/.test(title.replace(/\s/g, ''))) return questionRequired;
     if (/教材|课件|课文|阅读/.test(title)) return '教材或课件的完成条件待核对';
     return null;
 }
@@ -615,7 +637,7 @@ async function scrollDocumentTask(page, readTasks, task, signal, guard, onPlayba
         signal.throwIfAborted();
         await guard();
         const snapshot = await readTasks();
-        if (snapshot.question) return '需要答题';
+        if (snapshot.blockingQuiz) return questionRequired;
         if (snapshot.sectionComplete) return null;
         const card = snapshot.tasks.find(candidate => candidate.frame === task.frame && candidate.index === task.index);
         if (card?.state === 'complete') return null;
@@ -701,27 +723,40 @@ async function scrollDocumentTask(page, readTasks, task, signal, guard, onPlayba
     return bottomSince === undefined ? '课件未能滚到末页' : unconfirmedDocument;
 }
 
-async function handleTab(page, chapterId, signal, guard, onTasks, onPlayback, registerSeek, videoTab, materialTab, readChapter) {
+async function handleTab(page, chapterId, signal, guard, onTasks, onPlayback, registerSeek,
+    { videoTab, materialTab, quizTab, readChapter, allowUnmarkedDocument, answer }) {
     const processed = new Set();
     const reasons = new Set();
-    const deferred = new Set();
+    const handleQuestion = async () => {
+        if (!answer) return questionRequired;
+        const issue = await answer();
+        if (issue) return issue;
+        const updated = await capture(page, chapterId);
+        return updated.blockingQuiz ? '已点击提交，等待平台确认' : null;
+    };
     const readTasks = async () => {
         const snapshot = await capture(page, chapterId);
-        if (!readChapter || snapshot.question) return snapshot;
+        if (!readChapter || snapshot.blockingQuiz) return snapshot;
         const row = await readChapter();
         if (row?.state === 'complete') return { ...snapshot, sectionComplete: true };
         const pending = snapshot.tasks.filter(task => task.state !== 'complete');
         if (row?.state === 'pending' && row.remaining === 1 && pending.length === 1 &&
-            pending[0].state === 'unknown' && pending[0].documentIndex >= 0) {
+            pending[0].documentIndex >= 0 &&
+            (pending[0].unlabeledTask || (allowUnmarkedDocument && pending[0].unmarkedDocument))) {
             return { ...snapshot, tasks: snapshot.tasks.map(task => task === pending[0]
                 ? { ...task, state: 'pending', inferredDocument: true } : task) };
         }
         return snapshot;
     };
     for (;;) {
-        const snapshot = await waitForTasks(readTasks, processed, signal, guard, videoTab, materialTab);
-        if (snapshot.question) return { blocking: [...reasons, '需要答题'], deferred: [...deferred] };
-        if (snapshot.sectionComplete) return { blocking: [], deferred: [] };
+        const snapshot = await waitForTasks(readTasks, processed, signal, guard, videoTab, materialTab, quizTab);
+        if (snapshot.blockingQuiz) {
+            const issue = await handleQuestion();
+            if (!issue) continue;
+            reasons.add(issue);
+            return { reasons: [...reasons], question: true };
+        }
+        if (snapshot.sectionComplete) return { reasons: [] };
         onTasks(snapshot.tasks);
         const candidate = snapshot.tasks.find(task => task.state === 'pending' &&
             (task.media?.ready || task.documentReady) && !processed.has(task.key));
@@ -729,7 +764,12 @@ async function handleTab(page, chapterId, signal, guard, onTasks, onPlayback, re
             for (const task of snapshot.tasks) {
                 if (task.state === 'pending' && task.media?.errorCode) reasons.add(playbackError(task.media.errorCode));
             }
-            if (!snapshot.tasks.length && !materialTab) reasons.add(videoTab ?
+            if (snapshot.inlineQuiz) {
+                await guard();
+                const issue = answer ? await answer() : questionRequired;
+                reasons.add(issue || '已点击提交，等待平台确认');
+            }
+            if (!snapshot.tasks.length && !materialTab && !snapshot.inlineQuiz) reasons.add(videoTab ?
                 '视频页签已打开，等待后仍未识别到任务卡片' : '没有识别到可核对的任务卡片');
             if (snapshot.tasks.some(task => task.state === 'unknown' ||
                 (task.state === 'pending' && task.iframeIndex < 0 && task.videoIndex < 0 && task.documentIndex < 0))) {
@@ -740,18 +780,24 @@ async function handleTab(page, chapterId, signal, guard, onTasks, onPlayback, re
             if (snapshot.tasks.some(task => task.state === 'pending' && task.documentIndex >= 0 && !processed.has(task.key))) {
                 reasons.add('未完成课件的查看器未就绪');
             }
-            return { blocking: [...reasons], deferred: [...deferred] };
+            return { reasons: [...reasons] };
         }
         processed.add(candidate.key);
         const reason = candidate.documentReady
             ? await scrollDocumentTask(page, readTasks, candidate, signal, guard, onPlayback)
             : await playTask(page, chapterId, candidate, signal, guard, onPlayback, registerSeek);
-        if (reason === unconfirmedVideo || reason === unconfirmedDocument) {
-            deferred.add(reason);
-            onPlayback(candidate, 'deferred', reason);
-        } else if (reason) {
-            return { blocking: [...reasons, reason], deferred: [...deferred] };
+        if (!reason) continue;
+        if (reason === questionRequired) {
+            const issue = await handleQuestion();
+            if (!issue) {
+                processed.delete(candidate.key);
+                continue;
+            }
+            reasons.add(issue);
+            return { reasons: [...reasons], question: true };
         }
+        reasons.add(reason);
+        onPlayback(candidate, 'deferred', reason);
     }
 }
 
@@ -767,16 +813,17 @@ async function waitForActive(page, isTarget, signal, guard, samples = 1) {
             if (/Execution context was destroyed|Cannot find context/i.test(error.message)) return [];
             throw error;
         });
-        const selected = rows.some(row => row.active && isTarget(row));
+        const selected = rows.find(row => row.active && isTarget(row));
         consecutive = selected ? (url === lastUrl ? consecutive + 1 : 1) : 0;
-        if (consecutive >= samples) return true;
+        if (consecutive >= samples) return selected;
         lastUrl = url;
         await delay(sampleInterval, undefined, { signal });
     }
-    return false;
+    return null;
 }
 
-async function processCourse(page, { signal, guard, onCatalog, onSection = () => {}, onTasks = () => {}, onPlayback = () => {}, registerSeek }) {
+async function processCourse(page, { signal, guard, onCatalog, onSection = () => {}, onTasks = () => {},
+    onPlayback = () => {}, onReview = () => {}, registerSeek, answerQuiz }) {
     await page.locator(rowsSelector).first().waitFor({ timeout: 45000, state: 'attached' });
     const processed = new Map();
     const rowKey = row => row.chapterId || (row.index + ':' + row.title);
@@ -816,13 +863,16 @@ async function processCourse(page, { signal, guard, onCatalog, onSection = () =>
         }
         const reasons = [];
         processed.set(rowKey(candidate), reasons);
-        let needsReview = false;
         const isTarget = row => candidate.chapterId && row.chapterId
             ? candidate.chapterId === row.chapterId
             : row.index === candidate.index && row.title === candidate.title;
-        if (manualType(candidate.title) === '需要答题') {
-            reasons.push('需要答题');
-            return halted(catalog, candidate, reasons);
+        const quizSection = manualType(candidate.title) === questionRequired;
+        const canAnswer = title => answerQuiz && !/考试|交卷|试卷/.test((candidate.title + title).replace(/\s/g, ''));
+        const mixed = candidate.remaining > 1 || /视频|课件|PPT/i.test(candidate.title);
+        if (quizSection && !canAnswer(candidate.title) && ((!candidate.active && !mixed) || /考试|试卷/.test(candidate.title))) {
+            reasons.push(questionRequired);
+            onReview(candidate, reasons);
+            continue;
         }
         onSection(candidate);
         if (!candidate.active) {
@@ -830,9 +880,14 @@ async function processCourse(page, { signal, guard, onCatalog, onSection = () =>
             await page.locator(rowsSelector).nth(candidate.index).locator('.posCatalog_name').first()
                 .click({ timeout: 5000 }).catch(error => { if (error.name !== 'TimeoutError') throw error; });
         }
-        if (!(await waitForActive(page, isTarget, signal, guard, 2))) {
+        const activeRow = await waitForActive(page, isTarget, signal, guard, 2);
+        if (!activeRow) {
             reasons.push('未能确认已切换到该小节');
             return halted(catalog, candidate, reasons);
+        }
+        if (activeRow.state === 'complete') {
+            processed.delete(rowKey(candidate));
+            continue;
         }
 
         const guardSection = async () => {
@@ -841,8 +896,13 @@ async function processCourse(page, { signal, guard, onCatalog, onSection = () =>
             }
         };
         const tabs = await page.locator(tabsSelector).evaluateAll(describeTabs);
-        reasons.push(...new Set(tabs.map(tab => manualType(tab.title)).filter(Boolean)));
-        const playableTabs = tabs.filter(tab => manualType(tab.title) !== '需要答题');
+        const skipQuiz = tab => manualType(tab.title) === questionRequired && !canAnswer(tab.title) &&
+            ((!tab.active && !mixed && !/视频|课件|PPT/i.test(tab.title)) || /考试|试卷/.test(tab.title));
+        for (const tab of tabs) {
+            const type = manualType(tab.title);
+            if (type && (type !== questionRequired || skipQuiz(tab)) && !reasons.includes(type)) reasons.push(type);
+        }
+        const playableTabs = tabs.filter(tab => !skipQuiz(tab));
         playableTabs.sort((a, b) => Number(b.title.includes('视频')) - Number(a.title.includes('视频')));
         for (const tab of (tabs.length ? playableTabs : [{ index: -1, title: '' }])) {
             await guardSection();
@@ -866,24 +926,41 @@ async function processCourse(page, { signal, guard, onCatalog, onSection = () =>
                 }
             }
             const materialTitle = tab.title || candidate.title;
-            const singleDocument = tabs.length <= 1 &&
-                /^(?:PPT|PDF|课件|教材|讲义|文档|课文|阅读)(?:课件|资料|资源)?$/i.test(materialTitle.trim());
-            const readChapter = singleDocument ? async () => (await page.locator(rowsSelector).evaluateAll(describeCatalog))
+            const readChapter = tabs.length <= 1 ? async () => (await page.locator(rowsSelector).evaluateAll(describeCatalog))
                 .find(row => row.active && isTarget(row)) : undefined;
-            const found = await handleTab(page, candidate.chapterId, signal, async () => {
+            const guardTab = async () => {
                 await guardSection();
                 if (!(await isActiveTab())) throw new StudyContextChangedError('当前学习页已离开所选页签');
-            }, tasks => onTasks(candidate, tab, tasks), (task, event, rate) => onPlayback(candidate, tab, task, event, rate),
-            registerSeek, tab.title.includes('视频'), /教材|课件|课文|阅读|PPT|PDF|讲义|文档/i.test(materialTitle), readChapter).catch(error => {
+            };
+            const answer = canAnswer(tab.title) ? () => answerQuiz({
+                page, chapterId: candidate.chapterId, identity: [rowKey(candidate), tab.id || tab.index],
+                guard: guardTab, signal
+            }) : undefined;
+            const found = await handleTab(page, candidate.chapterId, signal, guardTab,
+            tasks => onTasks(candidate, tab, tasks), (task, event, rate) => onPlayback(candidate, tab, task, event, rate),
+            registerSeek, {
+                answer,
+                quizTab: manualType(tab.title) === questionRequired || (quizSection && tabs.length <= 1),
+                videoTab: tab.title.includes('视频'),
+                materialTab: /教材|课件|课文|阅读|PPT|PDF|讲义|文档/i.test(materialTitle),
+                allowUnmarkedDocument: /^(?:PPT|PDF|课件|教材|讲义|文档|课文|阅读)(?:课件|资料|资源)?$/i.test(materialTitle.trim()),
+                readChapter
+            }).catch(error => {
                 if (!(error instanceof StudyContextChangedError)) throw error;
-                return { blocking: [error.message], deferred: [] };
+                return { reasons: [error.message], contextChanged: true };
             });
-            for (const message of found.deferred) {
-                needsReview = true;
-                if (!reasons.includes(message)) reasons.unshift(message);
+            for (const message of found.reasons) {
+                if (!reasons.includes(message)) reasons.push(message);
             }
-            if (found.blocking.length) return halted(catalog, candidate, [...new Set([...found.blocking, ...reasons])]);
+            if (found.contextChanged) return halted(catalog, candidate, reasons);
+            if (found.question) break;
             if ((await page.locator(rowsSelector).evaluateAll(describeCatalog)).some(row => isTarget(row) && row.state === 'complete')) break;
+        }
+        if (reasons.includes(questionRequired)) {
+            await guardSection();
+            const current = (await page.locator(rowsSelector).evaluateAll(describeCatalog)).find(isTarget);
+            if (current?.state !== 'complete') onReview(current || candidate, reasons);
+            continue;
         }
         if (!reasons.length) reasons.push('平台尚未确认剩余任务完成');
         const deadline = Date.now() + 9000;
@@ -895,10 +972,10 @@ async function processCourse(page, { signal, guard, onCatalog, onSection = () =>
             if (latest.some(row => isTarget(row) && row.state === 'complete')) break;
         } while (Date.now() < deadline);
         const current = latest.find(isTarget);
-        if ((!current || current.state !== 'complete') && !needsReview) {
-            return halted(latest.length ? latest : catalog, current || candidate, reasons);
+        if (!current || current.state !== 'complete') {
+            onReview(current || candidate, reasons);
         }
     }
 }
 
-module.exports = { processCourse };
+module.exports = { processCourse, activeFrames };
